@@ -1,12 +1,16 @@
-// BTC Ledger bot: slow-trend follower on 15-minute candles quoted in BTC.
+// BTC Ledger bot: buy-and-hold from step 0 with a slow mean exit (Task D winner).
 //
 // Strategy (see STRATEGY.md for the full reasoning):
-//   Per asset (ETH, SOL, RAY, independently), keep the last 96 closes (24 hours).
-//   Once 96 closes are seen:
-//     - Buy 20% of total holdings when the close is above the 24h mean by more than
-//       0.5% AND the 24h mean is rising against its value 12 steps (3h) ago.
-//     - Sell 100% when the close falls back below the 24h mean.
-//     - Otherwise hold. No new buys in the last 8 steps of the window.
+//   Per asset (ETH, SOL, RAY, independently):
+//     - Step 0: buy 20% of total holdings immediately (no warm-up: the window
+//       is only 288 steps, and the slow rule's 30h warm-up spends over a third of
+//       it in cash).
+//     - Exit: sell 100% once 120 closes are seen and the close is 1% below
+//       the 30h mean (mean of the last 120 closes). The 1% band below the mean
+//       rides real trends longer and avoids whipsaw exits.
+//     - Re-enter: buy 20% when the close is above the 30h mean by more than
+//       0.8% AND the 30h mean is rising against its value 12 steps (3h) ago.
+//     - No new buys in the last 8 steps of the window.
 //   No randomness, no network, no state beyond the candles seen so far: the two
 //   grading runs answer every line identically.
 //
@@ -19,32 +23,35 @@
 //     (N a whole number 20 to 100). Any other answer counts as a hold.
 //   - Read lines until end of input, then exit.
 //
-// What it keeps of the rules, only as far as its one question (does it hold this asset?) needs:
-//   - An order decided on an asset's line fills at the open of that asset's next candle, the next step's
-//     (t + 15 minutes). So when the asset's next line closes at exactly t + 15 minutes the order filled: a
-//     buy leaves it holding, a sell of 100% leaves it holding none. When the next line is later (the asset
-//     had no candle at the next step) the order was rejected and nothing changed. An order on the last step
-//     never fills, and nothing more is read then.
-//   - It does not track the BTC balance: a buy the replay rejects (insufficient_btc, or zero_qty at the
-//     fill) still reads to it as held, so its next exit signal sends a sell 100 that the replay rejects
-//     (no_position), a logged rejection and no trade. That cannot happen at 20% sizing with at most three
-//     positions: three simultaneous 20% buys are 60% of holdings, always affordable from a full balance,
-//     and a buy decided while already holding is never sent.
-//   - Prices are compared as BigInt: the strings are exact, no float touches them. The 24h mean is kept
-//     as the exact integer sum of the last 96 closes, so every comparison is exact integer arithmetic:
-//       close above mean by 0.5%  <=>  close * 96 * 1000 > sum * 1005
-//       close below mean          <=>  close * 96 < sum
-//       mean rising               <=>  sum(now) > sum(12 steps ago)
+// Fill tracking (same as the submitted slow-trend bot): an order decided on an
+// asset's line fills at the open of that asset's next candle, the next step's
+// (t + 15 minutes). So when the asset's next line closes at exactly t + 15
+// minutes the order filled: a buy leaves it holding, a sell of 100% leaves it
+// holding none. When the next line is later (the asset had no candle at the
+// next step) the order was rejected and nothing changed. An order on the last
+// step never fills, and nothing more is read then.
+//   - It does not track the BTC balance: a buy the replay rejects
+//     (insufficient_btc, or zero_qty at the fill) still reads to it as held.
+//     That cannot happen here: the three step-0 buys are 20% each (60% of
+//     holdings, always affordable from a full balance), and a re-entry buy is
+//     only sent while holding nothing of that asset, at 20% of holdings.
+//   - Prices are compared as BigInt: the strings are exact, no float touches
+//     them. The 30h mean is kept as the exact integer sum of the last 120
+//     closes, so every comparison is exact integer arithmetic:
+//       close 1% below mean     <=>  close * 120 * 1000 < sum * 990
+//       close above mean by 0.8% <=> close * 120 * 1000 > sum * 1008
+//       mean rising             <=>  sum(now) > sum(12 steps ago)
 //
 // Laid out like an entrant's repository: the grader runs `node /bot/main.ts` with this directory mounted
 // at /bot. One file, no import, erasable TypeScript (node 22 runs it as it is). Lines are split on "\n"
 // alone, never on a lone "\r"; every line read is answered, an empty one or one it cannot read with a hold.
 
 const STEP_MS = 15 * 60_000;
-const SLOW = 96; // 24h of 15-minute closes
+const SLOW = 120; // 30h of 15-minute closes
 const RISE_LAG = 12; // 3h: the mean then, to compare against the mean now
 const BUY_PCT = 20;
 const SELL_PCT = 100;
+const EXIT_PERMILLE = 10; // sell once the close is 1% below the mean
 const NO_BUY_AFTER_STEP = 280; // the last 8 steps take no new position
 const HOLD = { action: 'hold' } as const;
 
@@ -52,6 +59,7 @@ const HOLD = { action: 'hold' } as const;
 interface AssetView {
   closes: bigint[];
   held: boolean;
+  entered: boolean;
   pending: { side: 'buy' | 'sell'; t: number } | null;
 }
 
@@ -100,25 +108,31 @@ function decide(line: string): object {
   if (tFirst === null) tFirst = tt;
   const step = Math.floor((tt - tFirst) / STEP_MS);
   let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { closes: [], held: false, pending: null }));
+  if (v === undefined) views.set(asset, (v = { closes: [], held: false, entered: false, pending: null }));
   // The order decided on this asset's previous line filled at this candle's open only when this is the very next step.
   if (v.pending !== null && tt === v.pending.t + STEP_MS) v.held = v.pending.side === 'buy';
   v.pending = null;
   const k = BigInt(close);
   v.closes.push(k);
+  // Initial entry: buy 20% on the very first step, no warm-up.
+  if (!v.entered && step === 0) {
+    v.entered = true;
+    v.pending = { side: 'buy', t: tt };
+    return { action: 'buy', pct: BUY_PCT };
+  }
   if (v.closes.length < SLOW) return HOLD;
   const sum = sumLast(v.closes, SLOW, 0);
   if (v.held) {
-    // Exit: the close fell back below the 24h mean.
-    if (k * BigInt(SLOW) < sum) {
+    // Exit: the close fell 1% below the 30h mean.
+    if (k * BigInt(SLOW) * 1000n < sum * BigInt(1000 - EXIT_PERMILLE)) {
       v.pending = { side: 'sell', t: tt };
       return { action: 'sell', pct: SELL_PCT };
     }
     return HOLD;
   }
-  // Not held: enter only above the mean by 0.5%, with the mean rising over the last 3 hours.
+  // Not held: re-enter only above the mean by 0.8%, with the mean rising over the last 3 hours.
   if (step >= NO_BUY_AFTER_STEP) return HOLD;
-  if (k * BigInt(SLOW) * 1000n <= sum * 1005n) return HOLD;
+  if (k * BigInt(SLOW) * 1000n <= sum * 1008n) return HOLD;
   if (v.closes.length >= SLOW + RISE_LAG) {
     const sumOld = sumLast(v.closes, SLOW, RISE_LAG);
     if (sum <= sumOld) return HOLD;
